@@ -1,8 +1,10 @@
 import logging
-import re, os
+import os
+import re
+import tempfile
 
 import maigret
-from maigret.result import QueryStatus
+from maigret.result import MaigretCheckStatus
 from maigret.sites import MaigretDatabase
 from maigret.report import save_pdf_report, generate_report_context
 from telethon.sync import TelegramClient, events
@@ -10,8 +12,9 @@ from telethon.sync import TelegramClient, events
 API_ID = os.getenv('API_ID')
 API_HASH = os.getenv('API_HASH')
 
-MAIGRET_DB_FILE = 'data.json' # wget https://raw.githubusercontent.com/soxoj/maigret/main/maigret/resources/data.json
-COOKIES_FILE = "cookies.txt"  # wget https://raw.githubusercontent.com/soxoj/maigret/main/cookies.txt
+# The site database that ships with the installed Maigret, so the bot always
+# matches the Maigret version it runs (upgrade Maigret to get new sites).
+MAIGRET_DB_FILE = os.path.join(os.path.dirname(maigret.__file__), 'resources', 'data.json')
 id_type = "username"
 USERNAME_REGEXP = r'^[a-zA-Z0-9-_\.]{5,}$'
 ADMIN_USERNAME = '@soxoj'
@@ -20,6 +23,8 @@ ADMIN_USERNAME = '@soxoj'
 TOP_SITES_COUNT = 1500
 # Maigret HTTP requests timeout
 TIMEOUT = 30
+# Telegram text message size limit
+TELEGRAM_MESSAGE_LIMIT = 4096
 
 
 def setup_logger(log_level, name):
@@ -36,41 +41,48 @@ async def maigret_search(username):
 
     db = MaigretDatabase().load_from_path(MAIGRET_DB_FILE)
 
-    sites = db.ranked_sites_dict(top=TOP_SITES_COUNT)
+    sites = db.ranked_sites_dict(top=TOP_SITES_COUNT, disabled=False)
 
     results = await maigret.search(username=username,
                                    site_dict=sites,
                                    timeout=TIMEOUT,
                                    logger=logger,
                                    id_type=id_type,
-                                   cookies=COOKIES_FILE,
                                    )
     return results
 
 
-def merge_sites_into_messages(found_sites):
+def merge_sites_into_messages(found_sites, limit=TELEGRAM_MESSAGE_LIMIT):
     """
-        Join links to found accounts and make telegram messages list
+        Join links to found accounts and make telegram messages list,
+        each one not longer than the Telegram message size limit
     """
     if not found_sites:
         return ['No accounts found!']
 
-    found_accounts = len(found_sites)
-    found_sites_messages = []
-    found_sites_entry = found_sites[0]
+    prefix = f'{len(found_sites)} accounts found:\n'
+    messages = []
+    current = ''
 
-    for i in range(len(found_sites) - 1):
-        found_sites_entry = ', '.join([found_sites_entry, found_sites[i + 1]])
+    for link in found_sites:
+        candidate = f'{current}, {link}' if current else link
+        if current and len(prefix) + len(candidate) > limit:
+            messages.append(prefix + current)
+            prefix = ''
+            current = link
+        else:
+            current = candidate
 
-        if len(found_sites_entry) >= 4096:
-            found_sites_messages.append(found_sites_entry)
-            found_sites_entry = ''
+    messages.append(prefix + current)
+    return messages
 
-    if found_sites_entry != '':
-        found_sites_messages.append(found_sites_entry)
 
-    output_messages = [f'{found_accounts} accounts found:\n{found_sites_messages[0]}'] + found_sites_messages[1:]
-    return output_messages
+def parse_username(text):
+    """
+        Return a valid username from a user message, or None
+    """
+    text = (text or '').strip().lstrip('@')
+    return text if re.fullmatch(USERNAME_REGEXP, text) else None
 
 
 async def search(username):
@@ -79,21 +91,18 @@ async def search(username):
         :return:
             - list of telegram messages
             - list of dicts with found results data
+            - path to a PDF report, or None if it could not be made
     """
     try:
         results = await maigret_search(username)
     except Exception as e:
         logging.error(e)
-        return ['An error occurred, send username once again.'], []
+        return ['An error occurred, send username once again.'], [], None
 
     found_exact_accounts = []
-    general_results = []
-    general_results.append((username, id_type, results))
-    report_context = generate_report_context(general_results)
-    save_pdf_report(f"{username}_report.pdf", report_context)
 
     for site, data in results.items():
-        if data['status'].status != QueryStatus.CLAIMED:
+        if data['status'].status != MaigretCheckStatus.CLAIMED:
             continue
         url = data['url_user']
         account_link = f'[{site}]({url})'
@@ -103,14 +112,40 @@ async def search(username):
             found_exact_accounts.append(account_link)
 
     if not found_exact_accounts:
-        return [], []
+        return [], [], None
 
     messages = merge_sites_into_messages(found_exact_accounts)
 
     # full found results data
-    results = list(filter(lambda x: x['status'].status == QueryStatus.CLAIMED, list(results.values())))
+    claimed = [x for x in results.values() if x['status'].status == MaigretCheckStatus.CLAIMED]
 
-    return messages, results
+    # the PDF is a bonus: the text answer is sent even if it cannot be built
+    report_path = None
+    try:
+        report_context = generate_report_context([(username, id_type, results)])
+        report_dir = tempfile.mkdtemp(prefix='maigret-bot-')
+        report_path = os.path.join(report_dir, f'{username}_report.pdf')
+        save_pdf_report(report_path, report_context)
+    except Exception as e:
+        logging.error(e)
+        remove_report(report_path)
+        report_path = None
+
+    return messages, claimed, report_path
+
+
+def remove_report(report_path):
+    """
+        Delete a temporary report file and its folder
+    """
+    if not report_path:
+        return
+    try:
+        if os.path.isfile(report_path):
+            os.remove(report_path)
+        os.rmdir(os.path.dirname(report_path))
+    except OSError as e:
+        logging.warning(e)
 
 
 if __name__ == '__main__':
@@ -127,19 +162,18 @@ if __name__ == '__main__':
         #or if you want to use it in specified chat: @client.on(events.NewMessage(chats=(['chat_username'])))
         @client.on(events.NewMessage())
         async def handler(event):
-            msg = event.message.message
+            text = event.message.message
 
-            bot_logger.info(f'Got a message: {msg}')
+            bot_logger.info(f'Got a message: {text}')
 
             # checking for username format
-            msg = msg.lstrip('@')
-            username_regexp = re.search(USERNAME_REGEXP, msg)
+            msg = parse_username(text)
 
-            if not username_regexp:
-                bot_logger.warning('Too short username!')
+            if not msg:
+                bot_logger.warning('Wrong username format!')
                 await event.reply('Username must be more than 4 characters '
                                   'and can only consist of Latin letters, '
-                                  'numbers, minus and underscore.')
+                                  'numbers, dots, minus and underscore.')
                 return
 
             async with client.action(event.chat_id, 'typing'):
@@ -147,24 +181,26 @@ if __name__ == '__main__':
                 await event.reply(f'Searching by username `{msg}`...')
 
             # call Maigret
-            output_messages, sites = await search(msg)
+            output_messages, sites, report_path = await search(msg)
             bot_logger.info(f'Completed: {len(sites)} sites/results and {len(output_messages)} text messages.')
 
-            if not output_messages:
-                await event.reply('No accounts found!')
-            else:
-                for output_message in output_messages:
-                    try:
+            try:
+                if not output_messages:
+                    await event.reply('No accounts found!')
+                else:
+                    for output_message in output_messages:
                         await event.reply(output_message)
-                        filename = f"{msg}_report.pdf"
-                        bot_logger.info(f"{filename=}")
-                        if(os.path.isfile(filename)):
-                            async with client.action(event.from_id, 'document') as action:
-                                await client.send_file(event.from_id, filename, progress_callback=action.progress)
-                    except Exception as e:
-                        bot_logger.error(e, exc_info=True)
-                        await event.reply('Unexpected error has been occurred. '
-                                          f'Write a message {ADMIN_USERNAME}, he will fix it.')
+                    if report_path:
+                        async with client.action(event.chat_id, 'document') as action:
+                            await client.send_file(event.chat_id, report_path,
+                                                   reply_to=event.message,
+                                                   progress_callback=action.progress)
+            except Exception as e:
+                bot_logger.error(e, exc_info=True)
+                await event.reply('Unexpected error has been occurred. '
+                                  f'Write a message {ADMIN_USERNAME}, he will fix it.')
+            finally:
+                remove_report(report_path)
 
 
         # uncomment to send you message on each script launch
